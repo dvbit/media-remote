@@ -1,0 +1,35 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Media Remote konfigurieren",
+        "description": "Wählen Sie Ihre Spotify- und Linkplay-Mediaplayer-Entitäten aus.",
+        "data": {
+          "spotify_entity": "Spotify Mediaplayer",
+          "linkplay_entity": "Linkplay Mediaplayer (Wiedergabeziel)"
+        }
+      }
+    },
+    "error": {
+      "invalid_entity": "Die ausgewählte Entität ist kein Mediaplayer.",
+      "same_entity": "Spotify- und Linkplay-Entitäten müssen unterschiedlich sein."
+    },
+    "abort": {
+      "already_configured": "Diese Kombination ist bereits konfiguriert.",
+      "not_enough_players": "Mindestens zwei Mediaplayer-Entitäten sind erforderlich."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "state": { "name": "Wiedergabestatus" },
+      "title": { "name": "Titel" },
+      "artist": { "name": "Künstler" },
+      "album": { "name": "Album" },
+      "artwork_url": { "name": "Cover-URL" },
+      "progress": { "name": "Wiedergabefortschritt" },
+      "duration": { "name": "Titeldauer" },
+      "volume": { "name": "Lautstärke" },
+      "browse_json": { "name": "Navigationsergebnisse" }
+    }
+  }
+}

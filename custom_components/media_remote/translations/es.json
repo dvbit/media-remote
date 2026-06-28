@@ -1,0 +1,35 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Configurar Media Remote",
+        "description": "Seleccione sus entidades de reproductor multimedia Spotify y Linkplay.",
+        "data": {
+          "spotify_entity": "Reproductor Spotify",
+          "linkplay_entity": "Reproductor Linkplay (destino de reproducción)"
+        }
+      }
+    },
+    "error": {
+      "invalid_entity": "La entidad seleccionada no es un reproductor multimedia.",
+      "same_entity": "Las entidades Spotify y Linkplay deben ser diferentes."
+    },
+    "abort": {
+      "already_configured": "Esta combinación ya está configurada.",
+      "not_enough_players": "Se necesitan al menos dos entidades de reproductor multimedia."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "state": { "name": "Estado de reproducción" },
+      "title": { "name": "Título de la pista" },
+      "artist": { "name": "Artista" },
+      "album": { "name": "Álbum" },
+      "artwork_url": { "name": "URL de la carátula" },
+      "progress": { "name": "Progreso de reproducción" },
+      "duration": { "name": "Duración de la pista" },
+      "volume": { "name": "Volumen" },
+      "browse_json": { "name": "Resultados de navegación" }
+    }
+  }
+}

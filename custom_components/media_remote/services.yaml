@@ -1,0 +1,77 @@
+# Service definitions for Media Remote integration
+# Ref: Media Remote Specification v1.0
+# https://developers.home-assistant.io/docs/dev_101_services/#service-descriptions
+
+browse:
+  name: Browse Media
+  description: Navigate the Spotify media library. Actions: root (go to library root), item (drill into an item by index), back (go up one level).
+  fields:
+    action:
+      name: Action
+      description: "Browse action: root, item, or back"
+      required: true
+      example: "root"
+      selector:
+        select:
+          options:
+            - "root"
+            - "item"
+            - "back"
+    index:
+      name: Item Index
+      description: Index of the item to drill into (only used with action=item)
+      required: false
+      default: 0
+      example: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          mode: box
+
+play_item:
+  name: Play Item
+  description: Play the browse item at the given index on the configured Linkplay device via Spotify Connect.
+  fields:
+    index:
+      name: Item Index
+      description: Index of the item in the current browse list to play
+      required: true
+      example: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          mode: box
+
+media_control:
+  name: Media Control
+  description: Playback control commands (play, pause, next, previous, volume).
+  fields:
+    command:
+      name: Command
+      description: "Control command: play, pause, play_pause, next, previous, volume_up, volume_down, volume_set"
+      required: true
+      example: "play_pause"
+      selector:
+        select:
+          options:
+            - "play"
+            - "pause"
+            - "play_pause"
+            - "next"
+            - "previous"
+            - "volume_up"
+            - "volume_down"
+            - "volume_set"
+    volume:
+      name: Volume Level
+      description: Volume level 0–100 (only used with command=volume_set)
+      required: false
+      default: 50
+      example: 50
+      selector:
+        number:
+          min: 0
+          max: 100
+          mode: slider

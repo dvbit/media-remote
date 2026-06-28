@@ -1,0 +1,1147 @@
+# ============================================================================
+# Media Remote — ESPHome LVGL Firmware
+# ============================================================================
+# Board: Guition ESP32-S3-4848S040 (480×480, capacitive touch, PSRAM)
+# Purpose: Spotify browse + now-playing display with Linkplay playback
+# Ref: Media Remote Specification v1.0
+#
+# Pages:
+#   1. Now Playing — artwork, title, artist, progress bar, controls
+#   2. Browse — scrollable list of Spotify library items
+#   3. Volume — arc slider for volume control
+#
+# Data flow:
+#   HA sensors → ESPHome text_sensors → LVGL widgets
+#   LVGL touch → homeassistant.service calls → HA services
+# ============================================================================
+
+# --- Substitutions for easy customization ---
+substitutions:
+  device_name: "media-remote"
+  friendly_name: "Media Remote"
+  # HA entity prefix — must match the Media Remote integration sensors
+  ha_prefix: "sensor.media_remote"
+
+# --- Core ESPHome configuration ---
+# Ref: https://esphome.io/components/esphome/
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  platformio_options:
+    # Required for PSRAM on this board
+    board_build.flash_mode: dio
+    board_build.arduino.memory_type: qio_opi
+
+# --- ESP32-S3 platform ---
+# Ref: https://esphome.io/components/esp32/
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+# --- PSRAM (required for LVGL + online_image) ---
+# Ref: https://esphome.io/components/psram/
+psram:
+  mode: octal
+  speed: 80MHz
+
+# --- Logging ---
+logger:
+  level: INFO
+
+# --- Home Assistant API ---
+# Ref: https://esphome.io/components/api/
+api:
+  encryption:
+    key: !secret api_key
+
+# --- OTA ---
+# Ref: https://esphome.io/components/ota/esphome/
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# --- WiFi ---
+# Ref: https://esphome.io/components/wifi/
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${device_name}-AP"
+    password: !secret ap_password
+  on_connect:
+    # Download artwork placeholder on WiFi connect
+    - component.update: artwork_image
+
+# --- HTTP Request (required by online_image) ---
+# Ref: https://esphome.io/components/http_request/
+http_request:
+
+# --- I2C Bus (for GT911 touch controller) ---
+# Ref: https://esphome.io/components/i2c/
+i2c:
+  sda: GPIO19
+  scl: GPIO45
+  scan: false
+  id: i2c_bus
+
+# --- SPI Bus (active but unused on this board variant) ---
+
+# --- Display: ST7701S via RPI_DPI_RGB ---
+# Ref: https://esphome.io/components/display/rpi_dpi_rgb/
+# Guition 4848S040 pinout
+display:
+  - platform: rpi_dpi_rgb
+    id: main_display
+    auto_clear_enabled: false
+    update_interval: never
+    color_order: RGB
+    pclk_frequency: 16MHz
+    dimensions:
+      width: 480
+      height: 480
+    de_pin: GPIO40
+    hsync_pin: GPIO39
+    vsync_pin: GPIO41
+    pclk_pin: GPIO42
+    data_pins:
+      red:
+        - GPIO45        # R0 — shared with I2C SCL (re-assigned after init)
+        - GPIO48        # R1
+        - GPIO47        # R2
+        - GPIO21        # R3
+        - GPIO14        # R4
+      green:
+        - GPIO5         # G0
+        - GPIO6         # G1
+        - GPIO7         # G2
+        - GPIO15        # G3
+        - GPIO16        # G4
+        - GPIO4         # G5
+      blue:
+        - GPIO8         # B0
+        - GPIO3         # B1
+        - GPIO46        # B2
+        - GPIO9         # B3
+        - GPIO1         # B4
+
+# --- Touchscreen: GT911 ---
+# Ref: https://esphome.io/components/touchscreen/gt911/
+touchscreen:
+  platform: gt911
+  i2c_id: i2c_bus
+  id: my_touchscreen
+
+# --- Backlight control via LEDC PWM ---
+# Ref: https://esphome.io/components/output/ledc/
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO38
+    frequency: 1000Hz
+
+# Backlight as a monochromatic light
+# Ref: https://esphome.io/components/light/monochromatic/
+light:
+  - platform: monochromatic
+    id: backlight
+    name: "Display Backlight"
+    output: backlight_pwm
+    default_transition_length: 500ms
+    restore_mode: ALWAYS_ON
+
+# --- Power pin for the display ---
+# Ref: Board-specific — GPIO pin enables display power
+switch:
+  - platform: gpio
+    id: display_power
+    pin:
+      number: GPIO2
+      mode: output
+    restore_mode: ALWAYS_ON
+
+# ============================================================================
+# ONLINE IMAGE — Artwork display
+# ============================================================================
+# Ref: https://esphome.io/components/online_image/
+# Uses JPEG format to avoid PNG decode issues on Guition 4848S040
+# (Ref: GitHub esphome/issues#6836)
+online_image:
+  - url: "https://via.placeholder.com/200x200.jpg?text=No+Art"
+    id: artwork_image
+    format: JPEG
+    type: RGB565
+    resize: 200x200
+    on_download_finished:
+      # Update the LVGL image widget after download
+      - lvgl.image.update:
+          id: lv_artwork
+          src: artwork_image
+    on_error:
+      - logger.log: "Artwork download failed"
+
+# ============================================================================
+# HOME ASSISTANT TEXT SENSORS — Receive now-playing data from HA
+# ============================================================================
+# Ref: https://esphome.io/components/text_sensor/homeassistant/
+text_sensor:
+  # Playback state: playing/paused/idle/off
+  - platform: homeassistant
+    id: ha_state
+    entity_id: ${ha_prefix}_state
+    on_value:
+      then:
+        - lvgl.label.update:
+            id: lv_play_icon
+            text: !lambda |-
+              // Update play/pause button icon based on state
+              // Ref: MDI icons — play vs pause
+              if (x == "playing") return "\U000F03E4";  // mdi:pause
+              return "\U000F040A";  // mdi:play
+
+  # Track title
+  - platform: homeassistant
+    id: ha_title
+    entity_id: ${ha_prefix}_title
+    on_value:
+      then:
+        - lvgl.label.update:
+            id: lv_title
+            text: !lambda 'return x;'
+
+  # Artist name
+  - platform: homeassistant
+    id: ha_artist
+    entity_id: ${ha_prefix}_artist
+    on_value:
+      then:
+        - lvgl.label.update:
+            id: lv_artist
+            text: !lambda 'return x;'
+
+  # Album name
+  - platform: homeassistant
+    id: ha_album
+    entity_id: ${ha_prefix}_album
+    on_value:
+      then:
+        - lvgl.label.update:
+            id: lv_album
+            text: !lambda 'return x;'
+
+  # Artwork URL — triggers image download when URL changes
+  - platform: homeassistant
+    id: ha_artwork_url
+    entity_id: ${ha_prefix}_artwork_url
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return x.length() > 10;'
+            then:
+              - online_image.set_url:
+                  id: artwork_image
+                  url: !lambda 'return x;'
+
+  # Browse JSON — list of items for the browse page
+  - platform: homeassistant
+    id: ha_browse_json
+    entity_id: ${ha_prefix}_browse_json
+    on_value:
+      then:
+        - script.execute: update_browse_list
+
+# Numeric sensors for progress, duration, volume
+sensor:
+  # Playback progress (seconds)
+  - platform: homeassistant
+    id: ha_progress
+    entity_id: ${ha_prefix}_progress
+    on_value:
+      then:
+        - lvgl.bar.update:
+            id: lv_progress_bar
+            value: !lambda |-
+              int dur = (int)id(ha_duration).state;
+              if (dur <= 0) return 0;
+              return (int)((x / dur) * 100);
+        - lvgl.label.update:
+            id: lv_progress_text
+            text: !lambda |-
+              int mins = (int)x / 60;
+              int secs = (int)x % 60;
+              int dur = (int)id(ha_duration).state;
+              int dmins = dur / 60;
+              int dsecs = dur % 60;
+              char buf[16];
+              snprintf(buf, sizeof(buf), "%d:%02d / %d:%02d", mins, secs, dmins, dsecs);
+              return std::string(buf);
+
+  # Track duration (seconds)
+  - platform: homeassistant
+    id: ha_duration
+    entity_id: ${ha_prefix}_duration
+
+  # Volume level (0–100)
+  - platform: homeassistant
+    id: ha_volume
+    entity_id: ${ha_prefix}_volume
+    on_value:
+      then:
+        - lvgl.arc.update:
+            id: lv_volume_arc
+            value: !lambda 'return (int)x;'
+        - lvgl.label.update:
+            id: lv_volume_text
+            text: !lambda |-
+              char buf[8];
+              snprintf(buf, sizeof(buf), "%d%%", (int)x);
+              return std::string(buf);
+
+# ============================================================================
+# FONTS — Custom fonts for the UI
+# ============================================================================
+# Ref: https://esphome.io/components/font/
+font:
+  # Title font — larger, bold
+  - file: "gfonts://Roboto"
+    id: font_title
+    size: 22
+    glyphs: >-
+      abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ
+      0123456789 .,;:!?'"()-+/&@#àèéìòùüöäñç
+  # Body font — regular
+  - file: "gfonts://Roboto"
+    id: font_body
+    size: 16
+    glyphs: >-
+      abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ
+      0123456789 .,;:!?'"()-+/&@#àèéìòùüöäñç
+  # Icon font — MDI icons for controls
+  - file: "https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf"
+    id: font_icons
+    size: 36
+    glyphs:
+      - "\U000F040A"  # mdi:play
+      - "\U000F03E4"  # mdi:pause
+      - "\U000F04AD"  # mdi:skip-next
+      - "\U000F04AE"  # mdi:skip-previous
+      - "\U000F057E"  # mdi:volume-high
+      - "\U000F0580"  # mdi:volume-off
+      - "\U000F04B2"  # mdi:shuffle
+      - "\U000F0456"  # mdi:repeat
+      - "\U000F002D"  # mdi:album
+      - "\U000F0CCB"  # mdi:arrow-left
+      - "\U000F054C"  # mdi:home
+      - "\U000F0187"  # mdi:dots-vertical
+  # Small icon font for browse list
+  - file: "https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf"
+    id: font_icons_sm
+    size: 24
+    glyphs:
+      - "\U000F040A"  # mdi:play
+      - "\U000F0142"  # mdi:chevron-right
+      - "\U000F002D"  # mdi:album
+      - "\U000F04B0"  # mdi:playlist-music
+      - "\U000F0CCB"  # mdi:arrow-left
+
+# ============================================================================
+# LVGL CONFIGURATION
+# ============================================================================
+# Ref: https://esphome.io/components/lvgl/
+lvgl:
+  displays:
+    - main_display
+  touchscreens:
+    - my_touchscreen
+  # Use a 12% buffer in internal RAM for faster redraws
+  # Ref: LVGL docs — buffer size optimization
+  buffer_size: 12%
+  color_depth: 16
+  pages:
+    # ==================================================================
+    # PAGE 1: NOW PLAYING
+    # ==================================================================
+    - id: page_now_playing
+      widgets:
+        # Background
+        - obj:
+            width: 480
+            height: 480
+            bg_color: 0x1a1a2e
+            bg_opa: COVER
+            pad_all: 0
+            border_width: 0
+            radius: 0
+            widgets:
+              # --- Artwork image (centered, top area) ---
+              - image:
+                  id: lv_artwork
+                  src: artwork_image
+                  align: TOP_MID
+                  y: 30
+                  bg_opa: TRANSP
+
+              # --- Track title ---
+              - label:
+                  id: lv_title
+                  text: "No track"
+                  align: TOP_MID
+                  y: 250
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  max_width: 440
+                  long_mode: SCROLL_CIRCULAR
+
+              # --- Artist name ---
+              - label:
+                  id: lv_artist
+                  text: ""
+                  align: TOP_MID
+                  y: 280
+                  text_font: font_body
+                  text_color: 0xB0B0B0
+                  max_width: 440
+                  long_mode: SCROLL_CIRCULAR
+
+              # --- Album name ---
+              - label:
+                  id: lv_album
+                  text: ""
+                  align: TOP_MID
+                  y: 305
+                  text_font: font_body
+                  text_color: 0x808080
+                  max_width: 440
+                  long_mode: DOT
+
+              # --- Progress bar ---
+              - bar:
+                  id: lv_progress_bar
+                  align: TOP_MID
+                  y: 340
+                  width: 400
+                  height: 6
+                  min_value: 0
+                  max_value: 100
+                  value: 0
+                  bg_color: 0x333355
+                  indicator:
+                    bg_color: 0x1DB954  # Spotify green
+
+              # --- Progress text (elapsed / total) ---
+              - label:
+                  id: lv_progress_text
+                  text: "0:00 / 0:00"
+                  align: TOP_MID
+                  y: 355
+                  text_font: font_body
+                  text_color: 0x808080
+
+              # --- Transport controls row ---
+              # Previous button
+              - button:
+                  id: btn_prev
+                  align: TOP_LEFT
+                  x: 80
+                  y: 390
+                  width: 60
+                  height: 60
+                  bg_opa: TRANSP
+                  border_width: 0
+                  shadow_width: 0
+                  on_click:
+                    - homeassistant.service:
+                        service: media_remote.media_control
+                        data:
+                          command: "previous"
+                  widgets:
+                    - label:
+                        text_font: font_icons
+                        text: "\U000F04AE"
+                        text_color: 0xFFFFFF
+                        align: CENTER
+
+              # Play/Pause button
+              - button:
+                  id: btn_play
+                  align: TOP_MID
+                  y: 385
+                  width: 70
+                  height: 70
+                  bg_color: 0x1DB954
+                  radius: 35
+                  on_click:
+                    - homeassistant.service:
+                        service: media_remote.media_control
+                        data:
+                          command: "play_pause"
+                  widgets:
+                    - label:
+                        id: lv_play_icon
+                        text_font: font_icons
+                        text: "\U000F040A"
+                        text_color: 0xFFFFFF
+                        align: CENTER
+
+              # Next button
+              - button:
+                  id: btn_next
+                  align: TOP_RIGHT
+                  x: -80
+                  y: 390
+                  width: 60
+                  height: 60
+                  bg_opa: TRANSP
+                  border_width: 0
+                  shadow_width: 0
+                  on_click:
+                    - homeassistant.service:
+                        service: media_remote.media_control
+                        data:
+                          command: "next"
+                  widgets:
+                    - label:
+                        text_font: font_icons
+                        text: "\U000F04AD"
+                        text_color: 0xFFFFFF
+                        align: CENTER
+
+              # --- Bottom navigation bar ---
+              # Browse button (bottom left)
+              - button:
+                  id: btn_go_browse
+                  align: BOTTOM_LEFT
+                  x: 20
+                  y: -5
+                  width: 60
+                  height: 40
+                  bg_opa: TRANSP
+                  border_width: 0
+                  shadow_width: 0
+                  on_click:
+                    # Navigate to browse page and trigger root browse
+                    - lvgl.page.show: page_browse
+                    - homeassistant.service:
+                        service: media_remote.browse
+                        data:
+                          action: "root"
+                  widgets:
+                    - label:
+                        text_font: font_icons_sm
+                        text: "\U000F04B0"
+                        text_color: 0x808080
+                        align: CENTER
+
+              # Volume button (bottom right)
+              - button:
+                  id: btn_go_volume
+                  align: BOTTOM_RIGHT
+                  x: -20
+                  y: -5
+                  width: 60
+                  height: 40
+                  bg_opa: TRANSP
+                  border_width: 0
+                  shadow_width: 0
+                  on_click:
+                    - lvgl.page.show: page_volume
+                  widgets:
+                    - label:
+                        text_font: font_icons_sm
+                        text: "\U000F057E"
+                        text_color: 0x808080
+                        align: CENTER
+
+    # ==================================================================
+    # PAGE 2: BROWSE
+    # ==================================================================
+    - id: page_browse
+      widgets:
+        - obj:
+            width: 480
+            height: 480
+            bg_color: 0x16213e
+            bg_opa: COVER
+            pad_all: 0
+            border_width: 0
+            radius: 0
+            widgets:
+              # --- Header bar ---
+              - obj:
+                  width: 480
+                  height: 50
+                  bg_color: 0x0f3460
+                  pad_all: 0
+                  border_width: 0
+                  radius: 0
+                  widgets:
+                    # Back button
+                    - button:
+                        id: btn_browse_back
+                        align: LEFT_MID
+                        x: 5
+                        width: 44
+                        height: 44
+                        bg_opa: TRANSP
+                        border_width: 0
+                        shadow_width: 0
+                        on_click:
+                          - homeassistant.service:
+                              service: media_remote.browse
+                              data:
+                                action: "back"
+                        widgets:
+                          - label:
+                              text_font: font_icons_sm
+                              text: "\U000F0CCB"
+                              text_color: 0xFFFFFF
+                              align: CENTER
+
+                    # Title
+                    - label:
+                        text: "Library"
+                        text_font: font_title
+                        text_color: 0xFFFFFF
+                        align: CENTER
+
+                    # Home (now playing) button
+                    - button:
+                        id: btn_browse_home
+                        align: RIGHT_MID
+                        x: -5
+                        width: 44
+                        height: 44
+                        bg_opa: TRANSP
+                        border_width: 0
+                        shadow_width: 0
+                        on_click:
+                          - lvgl.page.show: page_now_playing
+                        widgets:
+                          - label:
+                              text_font: font_icons_sm
+                              text: "\U000F054C"
+                              text_color: 0xFFFFFF
+                              align: CENTER
+
+              # --- Browse list (scrollable container) ---
+              # Items are created dynamically via the update_browse_list script
+              # Uses 8 pre-allocated button slots for performance
+              - obj:
+                  id: browse_list_container
+                  y: 50
+                  width: 480
+                  height: 430
+                  bg_opa: TRANSP
+                  border_width: 0
+                  pad_all: 5
+                  scrollbar_mode: AUTO
+                  layout:
+                    type: FLEX
+                    flex_flow: COLUMN
+                    pad_row: 4
+                  widgets:
+                    # Browse item slots (8 pre-allocated)
+                    # Each is a touchable row with icon + label
+                    - button:
+                        id: browse_item_0
+                        width: 460
+                        height: 50
+                        bg_color: 0x1a1a40
+                        radius: 8
+                        on_click:
+                          - script.execute:
+                              id: handle_browse_tap
+                              index: 0
+                        widgets:
+                          - label:
+                              id: browse_label_0
+                              text: ""
+                              text_font: font_body
+                              text_color: 0xFFFFFF
+                              align: LEFT_MID
+                              x: 10
+                              max_width: 380
+                              long_mode: DOT
+                          - label:
+                              id: browse_icon_0
+                              text: "\U000F0142"
+                              text_font: font_icons_sm
+                              text_color: 0x808080
+                              align: RIGHT_MID
+                              x: -10
+                    - button:
+                        id: browse_item_1
+                        width: 460
+                        height: 50
+                        bg_color: 0x1a1a40
+                        radius: 8
+                        on_click:
+                          - script.execute:
+                              id: handle_browse_tap
+                              index: 1
+                        widgets:
+                          - label:
+                              id: browse_label_1
+                              text: ""
+                              text_font: font_body
+                              text_color: 0xFFFFFF
+                              align: LEFT_MID
+                              x: 10
+                              max_width: 380
+                              long_mode: DOT
+                          - label:
+                              id: browse_icon_1
+                              text: "\U000F0142"
+                              text_font: font_icons_sm
+                              text_color: 0x808080
+                              align: RIGHT_MID
+                              x: -10
+                    - button:
+                        id: browse_item_2
+                        width: 460
+                        height: 50
+                        bg_color: 0x1a1a40
+                        radius: 8
+                        on_click:
+                          - script.execute:
+                              id: handle_browse_tap
+                              index: 2
+                        widgets:
+                          - label:
+                              id: browse_label_2
+                              text: ""
+                              text_font: font_body
+                              text_color: 0xFFFFFF
+                              align: LEFT_MID
+                              x: 10
+                              max_width: 380
+                              long_mode: DOT
+                          - label:
+                              id: browse_icon_2
+                              text: "\U000F0142"
+                              text_font: font_icons_sm
+                              text_color: 0x808080
+                              align: RIGHT_MID
+                              x: -10
+                    - button:
+                        id: browse_item_3
+                        width: 460
+                        height: 50
+                        bg_color: 0x1a1a40
+                        radius: 8
+                        on_click:
+                          - script.execute:
+                              id: handle_browse_tap
+                              index: 3
+                        widgets:
+                          - label:
+                              id: browse_label_3
+                              text: ""
+                              text_font: font_body
+                              text_color: 0xFFFFFF
+                              align: LEFT_MID
+                              x: 10
+                              max_width: 380
+                              long_mode: DOT
+                          - label:
+                              id: browse_icon_3
+                              text: "\U000F0142"
+                              text_font: font_icons_sm
+                              text_color: 0x808080
+                              align: RIGHT_MID
+                              x: -10
+                    - button:
+                        id: browse_item_4
+                        width: 460
+                        height: 50
+                        bg_color: 0x1a1a40
+                        radius: 8
+                        on_click:
+                          - script.execute:
+                              id: handle_browse_tap
+                              index: 4
+                        widgets:
+                          - label:
+                              id: browse_label_4
+                              text: ""
+                              text_font: font_body
+                              text_color: 0xFFFFFF
+                              align: LEFT_MID
+                              x: 10
+                              max_width: 380
+                              long_mode: DOT
+                          - label:
+                              id: browse_icon_4
+                              text: "\U000F0142"
+                              text_font: font_icons_sm
+                              text_color: 0x808080
+                              align: RIGHT_MID
+                              x: -10
+                    - button:
+                        id: browse_item_5
+                        width: 460
+                        height: 50
+                        bg_color: 0x1a1a40
+                        radius: 8
+                        on_click:
+                          - script.execute:
+                              id: handle_browse_tap
+                              index: 5
+                        widgets:
+                          - label:
+                              id: browse_label_5
+                              text: ""
+                              text_font: font_body
+                              text_color: 0xFFFFFF
+                              align: LEFT_MID
+                              x: 10
+                              max_width: 380
+                              long_mode: DOT
+                          - label:
+                              id: browse_icon_5
+                              text: "\U000F0142"
+                              text_font: font_icons_sm
+                              text_color: 0x808080
+                              align: RIGHT_MID
+                              x: -10
+                    - button:
+                        id: browse_item_6
+                        width: 460
+                        height: 50
+                        bg_color: 0x1a1a40
+                        radius: 8
+                        on_click:
+                          - script.execute:
+                              id: handle_browse_tap
+                              index: 6
+                        widgets:
+                          - label:
+                              id: browse_label_6
+                              text: ""
+                              text_font: font_body
+                              text_color: 0xFFFFFF
+                              align: LEFT_MID
+                              x: 10
+                              max_width: 380
+                              long_mode: DOT
+                          - label:
+                              id: browse_icon_6
+                              text: "\U000F0142"
+                              text_font: font_icons_sm
+                              text_color: 0x808080
+                              align: RIGHT_MID
+                              x: -10
+                    - button:
+                        id: browse_item_7
+                        width: 460
+                        height: 50
+                        bg_color: 0x1a1a40
+                        radius: 8
+                        on_click:
+                          - script.execute:
+                              id: handle_browse_tap
+                              index: 7
+                        widgets:
+                          - label:
+                              id: browse_label_7
+                              text: ""
+                              text_font: font_body
+                              text_color: 0xFFFFFF
+                              align: LEFT_MID
+                              x: 10
+                              max_width: 380
+                              long_mode: DOT
+                          - label:
+                              id: browse_icon_7
+                              text: "\U000F0142"
+                              text_font: font_icons_sm
+                              text_color: 0x808080
+                              align: RIGHT_MID
+                              x: -10
+
+    # ==================================================================
+    # PAGE 3: VOLUME
+    # ==================================================================
+    - id: page_volume
+      widgets:
+        - obj:
+            width: 480
+            height: 480
+            bg_color: 0x1a1a2e
+            bg_opa: COVER
+            pad_all: 0
+            border_width: 0
+            radius: 0
+            widgets:
+              # Back to now playing
+              - button:
+                  align: TOP_LEFT
+                  x: 10
+                  y: 10
+                  width: 44
+                  height: 44
+                  bg_opa: TRANSP
+                  border_width: 0
+                  shadow_width: 0
+                  on_click:
+                    - lvgl.page.show: page_now_playing
+                  widgets:
+                    - label:
+                        text_font: font_icons_sm
+                        text: "\U000F0CCB"
+                        text_color: 0xFFFFFF
+                        align: CENTER
+
+              - label:
+                  text: "Volume"
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  align: TOP_MID
+                  y: 20
+
+              # Volume arc (large, centered)
+              - arc:
+                  id: lv_volume_arc
+                  align: CENTER
+                  width: 300
+                  height: 300
+                  min_value: 0
+                  max_value: 100
+                  value: 50
+                  arc_width: 20
+                  start_angle: 135
+                  end_angle: 45
+                  indicator:
+                    arc_color: 0x1DB954
+                    arc_width: 20
+                  bg_arc_color: 0x333355
+                  knob:
+                    bg_color: 0xFFFFFF
+                    radius: 15
+                    pad_all: 8
+                  on_value:
+                    - homeassistant.service:
+                        service: media_remote.media_control
+                        data:
+                          command: "volume_set"
+                          volume: !lambda 'return (int)x;'
+
+              # Volume percentage text (inside the arc)
+              - label:
+                  id: lv_volume_text
+                  text: "50%"
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  align: CENTER
+
+              # Volume icon
+              - label:
+                  text: "\U000F057E"
+                  text_font: font_icons
+                  text_color: 0x1DB954
+                  align: CENTER
+                  y: 35
+
+# ============================================================================
+# GLOBALS — Store browse item count for dynamic show/hide
+# ============================================================================
+globals:
+  - id: browse_count
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+# ============================================================================
+# SCRIPTS
+# ============================================================================
+script:
+  # Parse browse JSON and update LVGL list labels
+  # Ref: JSON format from coordinator — [{"t":"title","i":0,"p":true,"e":false}, ...]
+  - id: update_browse_list
+    then:
+      - lambda: |-
+          // Get the raw JSON string from the text sensor
+          std::string json = id(ha_browse_json).state;
+          if (json.empty() || json == "[]") {
+            id(browse_count) = 0;
+            return;
+          }
+
+          // Simple JSON array parser for compact format
+          // Each item: {"t":"title","i":index,"p":can_play,"e":can_expand}
+          int count = 0;
+          size_t pos = 0;
+
+          // Array of label IDs for direct access
+          // (LVGL widget IDs are compile-time, accessed via id())
+          while (pos < json.size() && count < 8) {
+            // Find "t":" marker for title
+            size_t t_start = json.find("\"t\":\"", pos);
+            if (t_start == std::string::npos) break;
+            t_start += 5;  // skip "t":"
+            size_t t_end = json.find("\"", t_start);
+            if (t_end == std::string::npos) break;
+            std::string title = json.substr(t_start, t_end - t_start);
+
+            // Find "p": for can_play
+            size_t p_start = json.find("\"p\":", t_end);
+            bool can_play = false;
+            if (p_start != std::string::npos) {
+              can_play = (json[p_start + 4] == 't');
+            }
+
+            // Find "e": for can_expand
+            size_t e_start = json.find("\"e\":", t_end);
+            bool can_expand = false;
+            if (e_start != std::string::npos) {
+              can_expand = (json[e_start + 4] == 't');
+            }
+
+            // Update the corresponding LVGL label
+            // Icon: play for playable, chevron-right for expandable
+            std::string icon = can_play ? "\U000F040A" : "\U000F0142";
+
+            // Set label text and icon based on item index
+            switch (count) {
+              case 0:
+                lv_label_set_text(id(browse_label_0)->get_obj(), title.c_str());
+                lv_label_set_text(id(browse_icon_0)->get_obj(), icon.c_str());
+                break;
+              case 1:
+                lv_label_set_text(id(browse_label_1)->get_obj(), title.c_str());
+                lv_label_set_text(id(browse_icon_1)->get_obj(), icon.c_str());
+                break;
+              case 2:
+                lv_label_set_text(id(browse_label_2)->get_obj(), title.c_str());
+                lv_label_set_text(id(browse_icon_2)->get_obj(), icon.c_str());
+                break;
+              case 3:
+                lv_label_set_text(id(browse_label_3)->get_obj(), title.c_str());
+                lv_label_set_text(id(browse_icon_3)->get_obj(), icon.c_str());
+                break;
+              case 4:
+                lv_label_set_text(id(browse_label_4)->get_obj(), title.c_str());
+                lv_label_set_text(id(browse_icon_4)->get_obj(), icon.c_str());
+                break;
+              case 5:
+                lv_label_set_text(id(browse_label_5)->get_obj(), title.c_str());
+                lv_label_set_text(id(browse_icon_5)->get_obj(), icon.c_str());
+                break;
+              case 6:
+                lv_label_set_text(id(browse_label_6)->get_obj(), title.c_str());
+                lv_label_set_text(id(browse_icon_6)->get_obj(), icon.c_str());
+                break;
+              case 7:
+                lv_label_set_text(id(browse_label_7)->get_obj(), title.c_str());
+                lv_label_set_text(id(browse_icon_7)->get_obj(), icon.c_str());
+                break;
+            }
+
+            count++;
+            // Move position past current item's closing brace
+            pos = json.find("}", t_end);
+            if (pos == std::string::npos) break;
+            pos++;
+          }
+
+          id(browse_count) = count;
+
+          // Show/hide unused slots
+          for (int i = count; i < 8; i++) {
+            lv_obj_t *btn = nullptr;
+            switch (i) {
+              case 0: btn = id(browse_item_0)->get_obj(); break;
+              case 1: btn = id(browse_item_1)->get_obj(); break;
+              case 2: btn = id(browse_item_2)->get_obj(); break;
+              case 3: btn = id(browse_item_3)->get_obj(); break;
+              case 4: btn = id(browse_item_4)->get_obj(); break;
+              case 5: btn = id(browse_item_5)->get_obj(); break;
+              case 6: btn = id(browse_item_6)->get_obj(); break;
+              case 7: btn = id(browse_item_7)->get_obj(); break;
+            }
+            if (btn) lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+          }
+          for (int i = 0; i < count; i++) {
+            lv_obj_t *btn = nullptr;
+            switch (i) {
+              case 0: btn = id(browse_item_0)->get_obj(); break;
+              case 1: btn = id(browse_item_1)->get_obj(); break;
+              case 2: btn = id(browse_item_2)->get_obj(); break;
+              case 3: btn = id(browse_item_3)->get_obj(); break;
+              case 4: btn = id(browse_item_4)->get_obj(); break;
+              case 5: btn = id(browse_item_5)->get_obj(); break;
+              case 6: btn = id(browse_item_6)->get_obj(); break;
+              case 7: btn = id(browse_item_7)->get_obj(); break;
+            }
+            if (btn) lv_obj_clear_flag(btn, LV_OBJ_FLAG_HIDDEN);
+          }
+
+  # Handle browse item tap — decide whether to expand or play
+  - id: handle_browse_tap
+    parameters:
+      index: int
+    then:
+      - lambda: |-
+          // Check the browse JSON to determine if item is playable or expandable
+          std::string json = id(ha_browse_json).state;
+          // Find the item at this index — look for "i":N
+          char search[8];
+          snprintf(search, sizeof(search), "\"i\":%d", index);
+          size_t item_pos = json.find(search);
+          if (item_pos == std::string::npos) return;
+
+          // Check can_play flag
+          size_t p_pos = json.find("\"p\":", item_pos);
+          bool can_play = false;
+          if (p_pos != std::string::npos && (p_pos - item_pos) < 60) {
+            can_play = (json[p_pos + 4] == 't');
+          }
+
+          // Check can_expand flag
+          size_t e_pos = json.find("\"e\":", item_pos);
+          bool can_expand = false;
+          if (e_pos != std::string::npos && (e_pos - item_pos) < 60) {
+            can_expand = (json[e_pos + 4] == 't');
+          }
+
+          id(g_tap_index) = index;
+          id(g_tap_play) = can_play;
+          id(g_tap_expand) = can_expand;
+      - if:
+          condition:
+            lambda: 'return id(g_tap_expand);'
+          then:
+            # Expandable — drill into it
+            - homeassistant.service:
+                service: media_remote.browse
+                data:
+                  action: "item"
+                  index: !lambda 'return id(g_tap_index);'
+          else:
+            - if:
+                condition:
+                  lambda: 'return id(g_tap_play);'
+                then:
+                  # Playable — play it and switch to now playing
+                  - homeassistant.service:
+                      service: media_remote.play_item
+                      data:
+                        index: !lambda 'return id(g_tap_index);'
+                  - lvgl.page.show: page_now_playing
+
+# Additional globals for browse tap handling
+globals:
+  - id: g_tap_index
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: g_tap_play
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: g_tap_expand
+    type: bool
+    restore_value: no
+    initial_value: "false"

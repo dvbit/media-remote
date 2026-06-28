@@ -1,0 +1,13 @@
+{
+  "domain": "media_remote",
+  "name": "Media Remote",
+  "codeowners": ["@dvbit"],
+  "config_flow": true,
+  "dependencies": ["media_player"],
+  "documentation": "https://github.com/dvbit/media-remote",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/dvbit/media-remote/issues",
+  "requirements": [],
+  "version": "1.0.0"
+}
